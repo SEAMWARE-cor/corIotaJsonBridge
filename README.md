@@ -90,7 +90,8 @@ errors are iotagent-json's, `{"name": ..., "message": ...}`.
 ## Not built
 
 The drop-in provisioning API (`/iot/groups`, `/iot/devices` - a DataChannel comes from the
-configuration file), lazy attributes, JEXL expressions, explicitAttrs, MQTT TLS and credentials.
+configuration file), the configuration topic (`.../configuration/commands`), lazy attributes, JEXL
+expressions, explicitAttrs, MQTT TLS and credentials.
 
 ## Build and test
 
