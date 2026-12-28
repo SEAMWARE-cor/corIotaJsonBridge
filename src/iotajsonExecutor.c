@@ -914,13 +914,13 @@ char* iotajsonPullDeliver(const char* apikey, const char* deviceId)
 
 // -----------------------------------------------------------------------------
 //
-// onMessage - libmosquitto's thread: [/][json/]<apikey>/<deviceId>/cmdexe, a command's answer, and
+// messageTreat - libmosquitto's thread: [/][json/]<apikey>/<deviceId>/cmdexe, a command's answer, and
 // [/][json/]<apikey>/<deviceId>/attrs[/<attribute>], a measure
 //
 // json/<a>/<b>/attrs is the "json" level's multi-measure, not a single measure of the device <b>/attrs:
 // iotagent-json reads it so too.
 //
-static void onMessage(struct mosquitto* m, void* userdata, const struct mosquitto_message* msgP)
+static void messageTreat(struct mosquitto* m, void* userdata, const struct mosquitto_message* msgP)
 {
   (void) m;
   (void) userdata;
@@ -967,9 +967,9 @@ static void onMessage(struct mosquitto* m, void* userdata, const struct mosquitt
 
 // -----------------------------------------------------------------------------
 //
-// onConnect / onDisconnect - libmosquitto's thread; it reconnects by itself
+// connected / disconnected - libmosquitto's thread; it reconnects by itself
 //
-static void onConnect(struct mosquitto* m, void* userdata, int rc)
+static void connected(struct mosquitto* m, void* userdata, int rc)
 {
   (void) userdata;
 
@@ -999,13 +999,50 @@ static void onConnect(struct mosquitto* m, void* userdata, int rc)
   COR_V("iotajson: connected to %s", serverDesc);
 }
 
-static void onDisconnect(struct mosquitto* m, void* userdata, int rc)
+static void disconnected(struct mosquitto* m, void* userdata, int rc)
 {
   (void) m;
   (void) userdata;
 
   if (rc != 0)
     COR_W("iotajson: lost the MQTT server %s - reconnecting", serverDesc);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// onMessage, onConnect, onDisconnect - libmosquitto's thread, not to be cancelled in here
+//
+// The close has that thread cancelled (it may be waiting for a server that does not answer). Cancelled inside a callback -
+// each log line is a cancellation point - it would keep the log's mutex, the pending commands' or the broker's, and the
+// broker would hang on it.
+//
+static void onMessage(struct mosquitto* m, void* userdata, const struct mosquitto_message* msgP)
+{
+  int state;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  messageTreat(m, userdata, msgP);
+  pthread_setcancelstate(state, NULL);
+}
+
+static void onConnect(struct mosquitto* m, void* userdata, int rc)
+{
+  int state;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  connected(m, userdata, rc);
+  pthread_setcancelstate(state, NULL);
+}
+
+static void onDisconnect(struct mosquitto* m, void* userdata, int rc)
+{
+  int state;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  disconnected(m, userdata, rc);
+  pthread_setcancelstate(state, NULL);
 }
 
 
