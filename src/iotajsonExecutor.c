@@ -96,7 +96,6 @@ typedef struct HttpJob
 
 static const BridgeBroker*  brokerP     = NULL;
 static struct mosquitto*    mosq        = NULL;
-static bool                 connected   = false;
 static char                 serverDesc[300];
 
 static pthread_mutex_t      pendingMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -115,22 +114,24 @@ static bool                 southUp      = false;
 
 // -----------------------------------------------------------------------------
 //
-// report - serviceUpdateIn, if the broker has it
+// report - serviceUpdateIn; BRIDGE_NOT_FOUND: the execution has ended (its executionTimeout, for one)
 //
-static void reportProgress(const char* executionId, const char* status, const char* progressJson, const char* outputJson, const char* errorJson)
+static int reportProgress(const char* executionId, const char* status, const char* progressJson, const char* outputJson, const char* errorJson)
 {
   if ((brokerP == NULL) || (brokerP->abiVersion < 11) || (brokerP->serviceUpdateIn == NULL))
-    return;
+    return BRIDGE_UNSUPPORTED;
 
   int r = brokerP->serviceUpdateIn("iotajson", executionId, status, progressJson, outputJson, errorJson);
 
   if ((r != BRIDGE_OK) && (r != BRIDGE_NOT_FOUND))
     COR_W("iotajson: the broker did not take the report on '%s' (%d)", executionId, r);
+
+  return r;
 }
 
-static void report(const char* executionId, const char* status, const char* outputJson, const char* errorJson)
+static int report(const char* executionId, const char* status, const char* outputJson, const char* errorJson)
 {
-  reportProgress(executionId, status, NULL, outputJson, errorJson);
+  return reportProgress(executionId, status, NULL, outputJson, errorJson);
 }
 
 
@@ -153,7 +154,7 @@ static void pendingFree(Pending* p)
 //
 static void failed(const char* executionId, int status, const char* title, const char* detail)
 {
-  char      buf[2048];
+  char      buf[4096];                                // a detail is 511 bytes at most, 6 for each when escaped
   CorAlloc  ka;
   char      kaBuf[4096];
 
@@ -166,13 +167,8 @@ static void failed(const char* executionId, int status, const char* title, const
   corTreeChildAdd(pdP, corTreeInteger(&ka, "status", status));
   corTreeChildAdd(pdP, corTreeString(&ka, "detail", detail));
 
-  if (corJsonFastRenderSize(pdP) < (int) sizeof(buf))
-  {
-    corJsonFastRender(pdP, buf);
-    report(executionId, "failed", NULL, buf);
-  }
-  else
-    report(executionId, "failed", NULL, NULL);
+  corJsonFastRender(pdP, buf);
+  report(executionId, "failed", NULL, buf);
 
   corAllocBufferReset(&ka, false);
 }
@@ -181,10 +177,13 @@ static void failed(const char* executionId, int status, const char* title, const
 
 // -----------------------------------------------------------------------------
 //
-// render - a tree as JSON text, malloc'd
+// render - a tree as JSON text, malloc'd; NULL: out of memory (also when the tree is NULL for that reason)
 //
 static char* render(CorNode* nodeP)
 {
+  if (nodeP == NULL)
+    return NULL;
+
   int   size = corJsonFastRenderSize(nodeP) + 1;
   char* text = malloc(size);
 
@@ -198,19 +197,21 @@ static char* render(CorNode* nodeP)
 
 // -----------------------------------------------------------------------------
 //
-// commandPayload - {"<cmd>": <input.value>} - or the input without id and type, when it has no "value" -
-// malloc'd; NULL: the input is not a JSON object
+// commandPayload - {"<cmd>": <input.value>} - or the input without id and type, when it has no "value" - malloc'd in
+// *payloadP. BRIDGE_BAD_INPUT: the input is not a JSON object; BRIDGE_ERR: out of memory
 //
-static char* commandPayload(const char* cmd, const char* inputJson)
+static int commandPayload(const char* cmd, const char* inputJson, char** payloadP)
 {
   CorAlloc  ka;
   CorJson   cj;
   char      kaBuf[16 * 1024];
   char*     copy = strdup((inputJson != NULL) ? inputJson : "{}");
-  char*     out  = NULL;
+  int       rc   = BRIDGE_BAD_INPUT;
+
+  *payloadP = NULL;
 
   if (copy == NULL)
-    return NULL;
+    return BRIDGE_ERR;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 16 * 1024, NULL, "iotajson input");
   corJsonCreate(&cj, &ka);
@@ -233,23 +234,31 @@ static char* commandPayload(const char* cmd, const char* inputJson)
     else
       corTreeChildRemove(inP, valueP);
 
-    CorNode* payloadP = corTreeObject(&ka, NULL);
+    CorNode* objectP = corTreeObject(&ka, NULL);
 
-    valueP->name = (char*) cmd;
-    corTreeChildAdd(payloadP, valueP);
-    out = render(payloadP);
+    if (objectP != NULL)
+    {
+      valueP->name = (char*) cmd;
+      corTreeChildAdd(objectP, valueP);
+    }
+
+    *payloadP = render(objectP);
+    rc        = (*payloadP != NULL) ? BRIDGE_OK : BRIDGE_ERR;
   }
+  else if ((inP == NULL) && (cj.status == CorJsonAllocError))
+    rc = BRIDGE_ERR;
 
   corAllocBufferReset(&ka, false);
   free(copy);
-  return out;
+  return rc;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// segment - the next '/'-separated part of s into buf; NULL at the end
+// segment - the next '/'-separated part of s into buf; NULL: it is empty, or does not fit - cut, it would name another
+// device
 //
 static const char* segment(const char* s, char* buf, int size)
 {
@@ -257,9 +266,9 @@ static const char* segment(const char* s, char* buf, int size)
 
   while ((*s != 0) && (*s != '/') && (*s != '?'))
   {
-    if (n < size - 1)
-      buf[n++] = *s;
-    s++;
+    if (n == size - 1)
+      return NULL;
+    buf[n++] = *s++;
   }
   buf[n] = 0;
 
@@ -270,7 +279,7 @@ static const char* segment(const char* s, char* buf, int size)
 
 // -----------------------------------------------------------------------------
 //
-// queryParam - the value of 'name' in a query string (after '?'), into buf; false: not there
+// queryParam - the value of 'name' in a query string (after '?'), into buf; false: not there, or it does not fit
 //
 static bool queryParam(const char* query, const char* name, char* buf, int size)
 {
@@ -285,7 +294,8 @@ static bool queryParam(const char* query, const char* name, char* buf, int size)
       int         len = (end != NULL) ? (int) (end - v) : (int) strlen(v);
 
       if (len >= size)
-        len = size - 1;
+        return false;
+
       memcpy(buf, v, len);
       buf[len] = 0;
       return true;
@@ -367,10 +377,11 @@ static int mqttExecute(const char* url, const char* executionId, const char* inp
     return BRIDGE_ERR;
   }
 
-  char* payload = commandPayload(p.cmd, inputJson);
+  char* payload;
+  int   r = commandPayload(p.cmd, inputJson, &payload);
 
-  if (payload == NULL)
-    return BRIDGE_BAD_INPUT;
+  if (r != BRIDGE_OK)
+    return r;
 
   char topic[600];
 
@@ -447,14 +458,15 @@ static int pollExecute(const char* url, const char* executionId, const char* inp
     return BRIDGE_ERR;
 
   *pendingP = p;
-  pendingP->pull    = true;
-  pendingP->payload = commandPayload(p.cmd, inputJson);
+  pendingP->pull = true;
   snprintf(pendingP->executionId, sizeof(pendingP->executionId), "%s", executionId);
 
-  if (pendingP->payload == NULL)
+  int r = commandPayload(p.cmd, inputJson, &pendingP->payload);
+
+  if (r != BRIDGE_OK)
   {
     free(pendingP);
-    return BRIDGE_BAD_INPUT;
+    return r;
   }
 
   pendingAppend(pendingP);
@@ -508,20 +520,25 @@ static int httpExecute(const char* url, const char* executionId, const char* inp
     p = (end != NULL) ? end + 1 : NULL;
   }
 
-  char*    payload = commandPayload(cmd, inputJson);
-  HttpJob* jobP    = calloc(1, sizeof(HttpJob));
+  char*    payload;
+  int      r    = commandPayload(cmd, inputJson, &payload);
+  HttpJob* jobP = (r == BRIDGE_OK) ? calloc(1, sizeof(HttpJob)) : NULL;
 
-  if ((payload == NULL) || (jobP == NULL))
+  if ((jobP != NULL) && ((jobP->cmd = strdup(cmd)) == NULL))
+  {
+    free(jobP);
+    jobP = NULL;
+  }
+
+  if (jobP == NULL)
   {
     free(devUrl);
     free(payload);
-    free(jobP);
-    return (payload == NULL) ? BRIDGE_BAD_INPUT : BRIDGE_ERR;
+    return (r != BRIDGE_OK) ? r : BRIDGE_ERR;
   }
 
   jobP->url  = devUrl;
   jobP->body = payload;
-  jobP->cmd  = strdup(cmd);
   snprintf(jobP->executionId, sizeof(jobP->executionId), "%s", executionId);
 
   pthread_mutex_lock(&jobMutex);
@@ -553,45 +570,54 @@ static void httpAnswer(HttpJob* jobP, CorRestClientResponse* respP)
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 16 * 1024, NULL, "iotajson answer");
   corJsonCreate(&cj, &ka);
 
-  if ((respP->body != NULL) && (respP->bodyLen > 0))
+  if ((respP->body == NULL) || (respP->bodyLen <= 0))
+    report(jobP->executionId, "completed", NULL, NULL);
+  else
   {
     char* copy = corAlloc(&ka, respP->bodyLen + 1);   // the body by its length: it need not end in a NUL
     char* text = corAlloc(&ka, respP->bodyLen + 1);   // corJsonParse parses in place - a second copy
 
-    if ((copy == NULL) || (text == NULL))
+    if ((copy != NULL) && (text != NULL))
     {
-      corAllocBufferReset(&ka, false);
-      failed(jobP->executionId, 500, "Out Of Memory", "the device's answer could not be read");
-      return;
-    }
+      memcpy(copy, respP->body, respP->bodyLen);
+      memcpy(text, respP->body, respP->bodyLen);
+      copy[respP->bodyLen] = 0;
+      text[respP->bodyLen] = 0;
 
-    memcpy(copy, respP->body, respP->bodyLen);
-    memcpy(text, respP->body, respP->bodyLen);
-    copy[respP->bodyLen] = 0;
-    text[respP->bodyLen] = 0;
-
-    CorNode* bodyP = corJsonParse(&cj, copy);
-
-    if (bodyP != NULL)
-    {
-      CorNode* resultP = (bodyP->type == CorObject) ? corTreeLookup(bodyP, jobP->cmd) : NULL;
+      CorNode* bodyP   = corJsonParse(&cj, copy);
+      CorNode* resultP = ((bodyP != NULL) && (bodyP->type == CorObject)) ? corTreeLookup(bodyP, jobP->cmd) : NULL;
 
       if (resultP != NULL)
       {
         resultP->name = NULL;
         output = render(resultP);
       }
-      else
-        output = render(bodyP);
+      else if ((bodyP != NULL) || (cj.status != CorJsonAllocError))
+        output = render((bodyP != NULL) ? bodyP : corTreeString(&ka, NULL, text));
     }
-    else
-      output = render(corTreeString(&ka, NULL, text));
-  }
 
-  report(jobP->executionId, "completed", output, NULL);
+    if (output != NULL)
+      report(jobP->executionId, "completed", output, NULL);
+    else
+      failed(jobP->executionId, 500, "Out Of Memory", "the device's answer could not be read");
+  }
 
   free(output);
   corAllocBufferReset(&ka, false);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// jobFree -
+//
+static void jobFree(HttpJob* jobP)
+{
+  free(jobP->url);
+  free(jobP->body);
+  free(jobP->cmd);
+  free(jobP);
 }
 
 
@@ -651,11 +677,65 @@ static void* httpWorker(void* arg)
     corRestClientResponseCleanup(&resp);
     corRestClientRequestCleanup(&req);
 
-    free(jobP->url);
-    free(jobP->body);
-    free(jobP->cmd);
-    free(jobP);
+    jobFree(jobP);
   }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// pendingTake - the oldest command of that name the device has and has not answered, out of the list; NULL: none. A pull
+// command it has not asked for yet is not one: the device does not have it
+//
+static Pending* pendingTake(const char* apikey, const char* deviceId, const char* cmd)
+{
+  Pending* foundP = NULL;
+
+  pthread_mutex_lock(&pendingMutex);
+  for (Pending** pp = &pendingHead; *pp != NULL; pp = &(*pp)->next)
+  {
+    Pending* p = *pp;
+
+    if ((p->pull == true) && (p->delivered == false))
+      continue;
+
+    if ((strcmp(p->apikey, apikey) == 0) && (strcmp(p->deviceId, deviceId) == 0) && (strcmp(p->cmd, cmd) == 0))
+    {
+      *pp    = p->next;
+      foundP = p;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&pendingMutex);
+
+  return foundP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// complete - the oldest execution of the command on the device, completed with the output (JSON text)
+//
+// An execution the device never answered has ended at its executionTimeout, and is still in the list: the broker does not
+// know it any more. The answer is then for the next one - else every later answer would go to the execution before its own
+//
+static void complete(const char* apikey, const char* deviceId, const char* cmd, const char* outputJson)
+{
+  Pending* pendingP;
+
+  while ((pendingP = pendingTake(apikey, deviceId, cmd)) != NULL)
+  {
+    int r = report(pendingP->executionId, "completed", outputJson, NULL);
+
+    pendingFree(pendingP);
+
+    if (r != BRIDGE_NOT_FOUND)
+      return;
+  }
+
+  COR_W("iotajson: the answer to '%s' from %s/%s - no execution waits for it", cmd, apikey, deviceId);
 }
 
 
@@ -677,15 +757,24 @@ static void cmdexe(const char* apikey, const char* deviceId, const char* payload
   char* copy = malloc(len + 1);
 
   if (copy == NULL)
+  {
+    COR_E("iotajson: out of memory - the answer from %s/%s is lost", apikey, deviceId);
     return;
-  memcpy(copy, payload, len);
+  }
+
+  if (len > 0)                                        // an empty message has no payload to copy: NULL
+    memcpy(copy, payload, len);
   copy[len] = 0;
 
   CorNode* bodyP = corJsonParse(&cj, copy);
 
   if ((bodyP == NULL) || (bodyP->type != CorObject))
   {
-    COR_W("iotajson: cmdexe from %s/%s is not a JSON object - dropped", apikey, deviceId);
+    if ((bodyP == NULL) && (cj.status == CorJsonAllocError))
+      COR_E("iotajson: out of memory - the answer from %s/%s is lost", apikey, deviceId);
+    else
+      COR_W("iotajson: cmdexe from %s/%s is not a JSON object - dropped", apikey, deviceId);
+
     corAllocBufferReset(&ka, false);
     free(copy);
     return;
@@ -693,37 +782,18 @@ static void cmdexe(const char* apikey, const char* deviceId, const char* payload
 
   for (CorNode* mP = bodyP->value.head; mP != NULL; mP = mP->next)
   {
-    Pending* foundP = NULL;
-
-    pthread_mutex_lock(&pendingMutex);
-    for (Pending** pp = &pendingHead; *pp != NULL; pp = &(*pp)->next)
-    {
-      Pending* p = *pp;
-
-      if ((strcmp(p->apikey, apikey) == 0) && (strcmp(p->deviceId, deviceId) == 0) && (strcmp(p->cmd, mP->name) == 0))
-      {
-        *pp    = p->next;
-        foundP = p;
-        break;
-      }
-    }
-    pthread_mutex_unlock(&pendingMutex);
-
-    if (foundP == NULL)
-    {
-      COR_W("iotajson: cmdexe '%s' from %s/%s - no execution waits for it", mP->name, apikey, deviceId);
-      continue;
-    }
-
     const char* name = mP->name;
 
     mP->name = NULL;
     char* output = render(mP);
     mP->name = (char*) name;
 
-    report(foundP->executionId, "completed", output, NULL);
+    if (output != NULL)
+      complete(apikey, deviceId, name, output);
+    else
+      COR_E("iotajson: out of memory - the answer to '%s' from %s/%s is lost", name, apikey, deviceId);
+
     free(output);
-    pendingFree(foundP);
   }
 
   corAllocBufferReset(&ka, false);
@@ -752,6 +822,7 @@ void iotajsonCommandResult(const char* apikey, const char* deviceId, const char*
 char* iotajsonPullDeliver(const char* apikey, const char* deviceId)
 {
   Pending** deliveredV = NULL;
+  char    (*idV)[128]  = NULL;
   int       delivered  = 0;
   int       size       = 3;
 
@@ -763,9 +834,11 @@ char* iotajsonPullDeliver(const char* apikey, const char* deviceId)
       delivered++;
   }
 
-  if ((delivered > 0) && ((deliveredV = malloc(delivered * sizeof(Pending*))) == NULL))
+  if ((delivered > 0) &&
+      (((deliveredV = malloc(delivered * sizeof(Pending*))) == NULL) || ((idV = malloc(delivered * sizeof(idV[0]))) == NULL)))
   {
     pthread_mutex_unlock(&pendingMutex);
+    free(deliveredV);
     return NULL;
   }
 
@@ -817,23 +890,16 @@ char* iotajsonPullDeliver(const char* apikey, const char* deviceId)
   //
   // Delivered - and reported so after the lock: the ids copied, as the answer may end an execution meanwhile
   //
-  char (*idV)[128] = (delivered > 0) ? malloc(delivered * 128) : NULL;
-
-  for (int ix = 0; ix < delivered; ix++)
+  for (int ix = 0; (ix < delivered) && (out != NULL); ix++)
   {
-    if (out != NULL)
-      deliveredV[ix]->delivered = true;
-    if (idV != NULL)
-      snprintf(idV[ix], 128, "%s", deliveredV[ix]->executionId);
+    deliveredV[ix]->delivered = true;
+    snprintf(idV[ix], 128, "%s", deliveredV[ix]->executionId);
   }
 
   pthread_mutex_unlock(&pendingMutex);
 
-  if ((out != NULL) && (idV != NULL))
-  {
-    for (int ix = 0; ix < delivered; ix++)
-      reportProgress(idV[ix], "executing", "{\"delivered\":true}", NULL, NULL);
-  }
+  for (int ix = 0; (ix < delivered) && (out != NULL); ix++)
+    reportProgress(idV[ix], "executing", "{\"delivered\":true}", NULL, NULL);
 
   free(idV);
   free(deliveredV);
@@ -909,8 +975,6 @@ static void onConnect(struct mosquitto* m, void* userdata, int rc)
     return;
   }
 
-  connected = true;
-
   //
   // The topics iotagent-json takes a command's answer on - with and without the "json" level
   //
@@ -935,8 +999,6 @@ static void onDisconnect(struct mosquitto* m, void* userdata, int rc)
 {
   (void) m;
   (void) userdata;
-
-  connected = false;
 
   if (rc != 0)
     COR_W("iotajson: lost the MQTT server %s - reconnecting", serverDesc);
@@ -1009,17 +1071,24 @@ static int mqttOpen(const char* uri)
 
 // -----------------------------------------------------------------------------
 //
-// iotajsonExecutorOpen -
+// executorOpen - what iotajsonExecutorOpen does, but for what a failure leaves behind
 //
-int iotajsonExecutorOpen(CorNode* serverP, CorNode* southP, const BridgeBroker* _brokerP)
+static int executorOpen(CorNode* serverP, CorNode* southP)
 {
-  brokerP = _brokerP;
-
   CorNode* uriP  = (serverP != NULL) ? corTreeLookup(serverP, "uri")  : NULL;
   CorNode* portP = (southP  != NULL) ? corTreeLookup(southP,  "port") : NULL;
 
-  if ((uriP != NULL) && (uriP->type == CorString) && (mqttOpen(uriP->value.s) != BRIDGE_OK))
-    return BRIDGE_ERR;
+  if (uriP != NULL)
+  {
+    if (uriP->type != CorString)
+    {
+      COR_E("iotajson: server.uri - a string, mqtt://host[:port]");
+      return BRIDGE_ERR;
+    }
+
+    if (mqttOpen(uriP->value.s) != BRIDGE_OK)
+      return BRIDGE_ERR;
+  }
 
   if (portP != NULL)
   {
@@ -1063,6 +1132,14 @@ void iotajsonExecutorClose(void)
     workerUp = false;
   }
 
+  while (jobHead != NULL)                             // the worker is gone: what it had not come to
+  {
+    HttpJob* jobP = jobHead;
+    jobHead = jobP->next;
+    jobFree(jobP);
+  }
+  jobTail = NULL;
+
   if (mosq != NULL)
   {
     mosquitto_disconnect(mosq);
@@ -1081,7 +1158,26 @@ void iotajsonExecutorClose(void)
   }
   pthread_mutex_unlock(&pendingMutex);
 
+  southUp = false;
   brokerP = NULL;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// iotajsonExecutorOpen -
+//
+int iotajsonExecutorOpen(CorNode* serverP, CorNode* southP, const BridgeBroker* _brokerP)
+{
+  brokerP = _brokerP;
+
+  int r = executorOpen(serverP, southP);
+
+  if (r != BRIDGE_OK)
+    iotajsonExecutorClose();                          // libmosquitto's thread may be up already
+
+  return r;
 }
 
 
