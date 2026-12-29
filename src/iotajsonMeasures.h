@@ -24,7 +24,7 @@
 //
 typedef enum IotaPayload
 {
-  IotaPayloadJson   = 0,                              // JSON - anything else is taken as text (HTTP) or bytes (MQTT)
+  IotaPayloadJson   = 0,                              // JSON - anything else is taken as bytes: the value is hex
   IotaPayloadText   = 1,                              // text/plain: the value is the text
   IotaPayloadBinary = 2                               // application/octet-stream, or MQTT's non-JSON: the value is hex
 } IotaPayload;
@@ -62,7 +62,8 @@ extern int iotajsonMeasureEndpointDel(const char* endpoint);
 // @param messageP   OUT, on anything but 200: the message
 //
 // @return 200, 400 (the body cannot be used), 404 (no DataChannel - no group: DEVICE_GROUP_NOT_FOUND, a
-//         group's devices but not this one: DEVICE_NOT_FOUND)
+//         group's devices but not this one: DEVICE_NOT_FOUND), 500 (INTERNAL_ERROR: out of memory, or the broker
+//         wrote nothing of a record - the measure is not stored)
 //
 extern int iotajsonMeasure
 (

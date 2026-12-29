@@ -103,6 +103,12 @@ static int iotajsonInit(const char* configFile, const BridgeBroker* brokerP)
   CorNode*  southP  = NULL;
   char*     text    = (configFile != NULL) ? configLoad(configFile) : NULL;
 
+  if ((configFile != NULL) && (text == NULL))
+  {
+    COR_E("iotajson: cannot read the bridge configuration '%s'", configFile);
+    return BRIDGE_ERR;
+  }
+
   corAllocBufferInit(&ka, buf, sizeof(buf), 16 * 1024, NULL, "iotajson config");
   corJsonCreate(&cj, &ka);
 
